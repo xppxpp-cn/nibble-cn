@@ -58,6 +58,7 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private let notifyField = NSTextField(string: "")
     // 健康狀態列：改鍵沒反應時的答案幾乎都在這三行裡（先前只有 CLI 的 `nibble doctor` 看得到）
     private let imValue = NSTextField(labelWithString: "正在检查…")
+    private let deviceReadValue = NSTextField(labelWithString: "等待设备应答…")
     private let axValue = NSTextField(labelWithString: "正在检查…")
     private let engineValue = NSTextField(labelWithString: "正在检查…")
     private let imFix = NSButton(title: "打开系统设置…", target: nil, action: nil)
@@ -73,6 +74,8 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private var lastRGB: String? = lastKnownRGB()
     private let buttonsPane = ButtonsPane()
     private var headerTimer: Timer?
+    private let headerQueue = DispatchQueue(label: "com.xppxpp.nibblecn.settings.header", qos: .utility)
+    private var headerReadInFlight = false
     private var statusClear: DispatchWorkItem?
     private var rememberWork: DispatchWorkItem?
     var initialTab: String?
@@ -174,9 +177,8 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         notifyRow.alignment = .centerY
 
         let statusHeader = nibbleSectionRow(sectionLabel("运行状态"),
-            help: "按键映射依赖三项状态：输入监控允许 Nibble 读取鼠标，"
-                + "辅助功能允许模拟按键，映射引擎运行在菜单栏程序中。"
-                + "权限状态取自实际运行引擎的进程；也可以运行 `nibble doctor` 检查。")
+            help: "输入监控是系统对设置进程的权限预检。设备通信显示设置窗口最近一次是否收到鼠标应答。"
+                + "辅助功能与映射状态来自菜单栏引擎。")
 
         let generalStack = NSStackView(views: [
             sectionLabel("DPI"), dpiControl, dpiCustomRow,
@@ -187,7 +189,8 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             rgbControl,
             NSBox(), launchRow, startupRow, notifyRow,
             NSBox(), statusHeader,
-            healthRow("输入监控", imValue, imFix),
+            healthRow("输入监控预检", imValue, imFix),
+            healthRow("设置窗口设备通信", deviceReadValue),
             healthRow("辅助功能", axValue, axFix),
             healthRow("按键映射引擎", engineValue, engineFix),
         ])
@@ -291,12 +294,12 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             aboutButton.centerYAnchor.constraint(equalTo: deviceLabel.centerYAnchor),
         ])
 
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 600),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 624),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
         window.title = "Nibble"
         window.contentView = root
-        window.contentMinSize = NSSize(width: 680, height: 580)
+        window.contentMinSize = NSSize(width: 680, height: 604)
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.center()
@@ -422,8 +425,9 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private func loadState() {
         do {
             let dev = try openDevice()
+            setHealth(deviceReadValue, ok: true, "设备已应答")
             deviceLabel.stringValue = (try? dev.name()) ?? "Logitech #\(lastIndex)"
-            updateBattery(dev)
+            if let battery = try? dev.battery() { showBattery(battery) }
             do {
                 let tr = dev.transport
                 // 連線細節屬於除錯資訊，放 hover；表頭留給名字和電量
@@ -445,21 +449,45 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
             showLighting()
             setStatus("就绪")
         } catch {
+            setHealth(deviceReadValue, ok: false, "未能连接设备")
+            deviceReadValue.toolTip = String(describing: error)
             deviceLabel.stringValue = "鼠标离线或处于休眠状态"
             batteryLabel.stringValue = "移动鼠标唤醒，然后重新打开此页面"
             setStatus("❌ \(error)", sticky: true)
         }
     }
 
-    /// 只更新表頭；失敗就沿用上次的值，不要把畫面清空或跳錯誤
-    /// （選單列的引擎同時握著裝置，偶爾搶不到很正常）
     private func refreshHeader() {
-        guard let dev = try? openDevice() else { return }
-        updateBattery(dev)
+        guard !headerReadInFlight else { return }
+        headerReadInFlight = true
+        let preferred = lastIndex
+        // The worker owns its transport and pumps its own run loop. Use another
+        // software ID so foreground settings requests cannot consume its replies.
+        let parentID = UInt8(getppid() % 15) + 1
+        let nextID = HIDPP.softwareID % 15 + 1
+        let swid = nextID == parentID ? nextID % 15 + 1 : nextID
+        headerQueue.async { [weak self] in
+            let result = Result {
+                let (device, _) = try uiOpenDevice(preferred: preferred, swid: swid)
+                return try? device.battery()
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.headerReadInFlight = false
+                switch result {
+                case .success(let battery):
+                    self.setHealth(self.deviceReadValue, ok: true, "设备已应答")
+                    self.deviceReadValue.toolTip = nil
+                    if let battery { self.showBattery(battery) }
+                case .failure(let error):
+                    self.setHealth(self.deviceReadValue, ok: false, "本次未能连接设备")
+                    self.deviceReadValue.toolTip = String(describing: error)
+                }
+            }
+        }
     }
 
-    private func updateBattery(_ dev: HIDPPDevice) {
-        guard let b = try? dev.battery() else { return }
+    private func showBattery(_ b: HIDPPDevice.Battery) {
         let volt = b.millivolts.map { String(format: " · %.2fV", Double($0) / 1000) } ?? ""
         batteryLabel.stringValue = "🔋 \(b.percent)%\(volt) · \(b.charging ? "正在充电" : "放电中")"
     }
@@ -546,7 +574,7 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         notifyField.isEnabled = limit != nil
     }
 
-    private func healthRow(_ title: String, _ value: NSTextField, _ fix: NSButton) -> NSStackView {
+    private func healthRow(_ title: String, _ value: NSTextField, _ fix: NSButton? = nil) -> NSStackView {
         let name = NSTextField(labelWithString: title)
         name.font = .systemFont(ofSize: 11, weight: .medium)
         name.textColor = .secondaryLabelColor
@@ -555,7 +583,7 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
         value.font = .systemFont(ofSize: 11)
         value.lineBreakMode = .byTruncatingTail
         value.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let row = NSStackView(views: [name, value, fix])
+        let row = NSStackView(views: [name, value] + (fix.map { [$0] } ?? []))
         row.spacing = 8
         row.alignment = .centerY
         return row
@@ -572,7 +600,7 @@ final class SettingsDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private func refreshHealth() {
         let im = inputMonitoringGranted()
-        setHealth(imValue, ok: im, im ? "已授权" : "未授权，Nibble 无法读取鼠标")
+        setHealth(imValue, ok: im, im ? "已通过" : "当前设置进程未通过系统预检")
         imFix.isHidden = im
 
         let st = EngineState.read()

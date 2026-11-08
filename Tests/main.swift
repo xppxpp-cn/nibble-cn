@@ -112,6 +112,16 @@ do {
     expectEqual(tr.sent.count, 1, "…without probing receiver indexes 1–6")
 }
 
+do {
+    let transport = MockTransport()
+    let backgroundID = HIDPP.softwareID % 15 + 1
+    transport.queued = [reply(0xFF, 0x00, fn: 1, swid: backgroundID, [4, 5, 0xAA])]
+    let found = discover(transport, maxIndex: 3, swid: backgroundID)
+    expectEqual(found.first?.idx, 0xFF, "background software ID survives receiver-to-direct fallback")
+    expectEqual(transport.sent.last?[2] ?? 0, 0x10 | backgroundID,
+                "fallback requests carry the background software ID")
+}
+
 // MARK: - 引擎選路（同樣是解耦後才測得到）
 
 section("remap engine selection")

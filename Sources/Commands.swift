@@ -2,22 +2,22 @@
 import Foundation
 
 /// 掃描一個 transport 上的裝置：接收器探測下掛索引 1–6，直連（藍牙）固定 0xFF
-func discover(_ tr: HIDPPTransport, maxIndex: UInt8 = 6)
+func discover(_ tr: HIDPPTransport, maxIndex: UInt8 = 6, swid: UInt8 = HIDPP.softwareID)
     -> [(idx: UInt8, dev: HIDPPDevice, ver: (major: Int, minor: Int))] {
     var out: [(idx: UInt8, dev: HIDPPDevice, ver: (major: Int, minor: Int))] = []
     if tr.isDirect {
-        let d = HIDPPDevice(transport: tr, index: 0xFF)
+        let d = HIDPPDevice(transport: tr, index: 0xFF, swid: swid)
         if let v = try? d.ping(timeout: 0.8) { out.append((0xFF, d, v)) }
         return out
     }
     for i in 1...maxIndex {
-        let d = HIDPPDevice(transport: tr, index: i)
+        let d = HIDPPDevice(transport: tr, index: i, swid: swid)
         if let v = try? d.ping(timeout: 0.6) { out.append((i, d, v)) }
     }
     // USB 上的 0xFF00 不一定是接收器——有線滑鼠（如 G502 插充電線）也在這頁，
     // 但它只回應直連索引 0xFF。1–6 都沒人時補問一次；真接收器會秒回 1.0 錯誤，不多花時間。
     if out.isEmpty {
-        let d = HIDPPDevice(transport: tr, index: 0xFF)
+        let d = HIDPPDevice(transport: tr, index: 0xFF, swid: swid)
         if let v = try? d.ping(timeout: 0.6) { out.append((0xFF, d, v)) }
     }
     return out
@@ -591,14 +591,14 @@ func cmdReplay(_ args: [String]) -> Int32 {
 // MARK: - UI 共用助手（menubar 與 settings window 共用）
 
 /// 先在第一個 transport 試偏好索引（0.4s 快 ping），失敗才走遍全部（含藍牙直連）
-func uiOpenDevice(preferred: UInt8) throws -> (dev: HIDPPDevice, index: UInt8) {
+func uiOpenDevice(preferred: UInt8, swid: UInt8 = HIDPP.softwareID) throws -> (dev: HIDPPDevice, index: UInt8) {
     let transports = try openHIDPPTransports()
     if let first = transports.first, !first.isDirect {
-        let d = HIDPPDevice(transport: first, index: preferred)
+        let d = HIDPPDevice(transport: first, index: preferred, swid: swid)
         if (try? d.ping(timeout: 0.4)) != nil { return (d, preferred) }
     }
     for tr in transports {
-        if let hit = discover(tr, maxIndex: 3).first { return (hit.dev, hit.idx) }
+        if let hit = discover(tr, maxIndex: 3, swid: swid).first { return (hit.dev, hit.idx) }
     }
     throw HIDPPError.timeout
 }
